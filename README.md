@@ -41,6 +41,8 @@ The **Find in Zotero** text action finds sources in your Zotero library for a se
 - the Zotero MCP server, [zotero-mcp](https://github.com/54yyyu/zotero-mcp) (installed e.g. with [zotero-mcp-setup](https://github.com/ehawkin/zotero-mcp-setup)), with its semantic search database built (`zotero-mcp update-db --fulltext`). The editor runs it over stdio, with the command and environment of the `zotero` server in Claude Desktop's configuration; otherwise `~/.local/bin/zotero-mcp` or `zotero-mcp` on the PATH. Set `HUMD_ZOTERO_MCP` to another command line to override this;
 - [Better BibTeX](https://retorque.re/zotero-better-bibtex/) in Zotero, which turns Zotero items into citation keys (also used by the `@` citation picker).
 
+To update zotero-mcp run `zotero-mcp update` in the Terminal.
+
 All searching happens locally.
 
 ## AI (optional)

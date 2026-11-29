@@ -364,6 +364,26 @@ _last_index_json: dict = {}
 _cache_lock = threading.Lock()
 
 
+# Links to records in a local research database:
+# http://localhost:8081/?record=<uuid> (other query parameters allowed).
+_RECORD_LINK_RE = re.compile(
+    r"(https?)://(?:localhost|127\.0\.0\.1)((?::\d+)?)/?\?(?:[^\s()<>\[\]\"'#]*&)?"
+    r"record=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+)
+
+
+def extract_record_links(content: str) -> list:
+    """The record links in a note, each as one canonical URL
+    ("http://localhost:8081/?record=<uuid>", also for 127.0.0.1), without
+    duplicates."""
+    found = []
+    for m in _RECORD_LINK_RE.finditer(content):
+        url = f"{m.group(1)}://localhost{m.group(2)}/?record={m.group(3).lower()}"
+        if url not in found:
+            found.append(url)
+    return found
+
+
 def _parse_md_file(fpath: str) -> dict:
     content = Path(fpath).read_text(encoding="utf-8")
     targets = []
@@ -377,6 +397,7 @@ def _parse_md_file(fpath: str) -> dict:
         "yaml_tags": extract_yaml_tags(content),
         "inline_tags": extract_inline_tags(content),
         "wikilinks": targets,
+        "records": extract_record_links(content),
     }
 
 
@@ -422,6 +443,7 @@ def build_link_index(vault_path: str) -> dict:
         items = [(f, _file_cache[f]) for f in files if f in _file_cache]
 
     backlinks: dict = {}
+    records: dict = {}  # record URL -> [stems of the notes that link to it]
     tags: dict = {}
     notes: dict = {}
     tag_index: dict = {}  # lowercased tag -> {name, count, files: [path]}
@@ -459,7 +481,14 @@ def build_link_index(vault_path: str) -> dict:
                 if stem not in backlinks[target]:
                     backlinks[target].append(stem)
 
+        for url in data.get("records", []):
+            records.setdefault(url, [])
+            if stem not in records[url]:
+                records[url].append(stem)
+
     for sources in backlinks.values():
+        sources.sort()
+    for sources in records.values():
         sources.sort()
     for entry in tag_index.values():
         entry["files"].sort()
@@ -468,6 +497,7 @@ def build_link_index(vault_path: str) -> dict:
 
     index = {
         "backlinks": backlinks,
+        "records": records,
         "tags": tags,
         "notes": notes,
         "tag_index": tag_index,
@@ -492,7 +522,80 @@ def get_link_index(vault_path: str) -> dict:
             return json.loads(index_path.read_text(encoding="utf-8"))
         except Exception:
             pass
-    return {"backlinks": {}, "tags": {}, "notes": {}, "tag_index": {}, "untagged": []}
+    return {"backlinks": {}, "records": {}, "tags": {}, "notes": {}, "tag_index": {}, "untagged": []}
+
+
+# ---------------------------------------------------------------------------
+# Records in the local research database (for the graph)
+# ---------------------------------------------------------------------------
+
+_record_cache: dict = {}  # URL -> (time fetched, summary)
+RECORD_CACHE_SECONDS = 60
+# The graph asks for a record only when its node is hovered, so a slow record
+# server can be given time.
+RECORD_TIMEOUT = 15
+
+
+def _record_summary(data: dict) -> dict:
+    """What the graph shows of a record: names, gender and when the person was
+    seen (the earliest firstseen and latest lastseen, also over residences)."""
+    def years(key):
+        vals = [data.get(key)] + [r.get(key) for r in data.get("residence") or [] if isinstance(r, dict)]
+        return [str(v).strip() for v in vals if v not in (None, "") and str(v).strip()]
+
+    def sort_key(v):
+        m = re.search(r"\d{3,4}", v)
+        return int(m.group()) if m else 0
+
+    first, last = years("firstseen"), years("lastseen")
+    return {
+        "firstname": str(data.get("firstname") or "").strip(),
+        "lastname": str(data.get("lastname") or "").strip(),
+        "gender": str(data.get("gender") or "").strip(),
+        "firstseen": min(first, key=sort_key) if first else "",
+        "lastseen": max(last, key=sort_key) if last else "",
+    }
+
+
+def fetch_record(url: str) -> dict:
+    """The summary of one record, from its URL with type=json added, or
+    {"error": why} when it isn't available: the record server isn't running,
+    doesn't answer within RECORD_TIMEOUT seconds, or answers with an error (404, 400, …)
+    or something that isn't a record. Records found are cached for a minute;
+    failures aren't, so starting the record server shows them right away."""
+    if not _RECORD_LINK_RE.fullmatch(url):
+        raise ValueError(f"Not a record link: {url}")
+    hit = _record_cache.get(url)
+    if hit and time.time() - hit[0] < RECORD_CACHE_SECONDS:
+        return hit[1]
+    try:
+        with urllib.request.urlopen(url + "&type=json", timeout=RECORD_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return {"error": "record not found" if e.code == 404 else f"record server error {e.code}"}
+    except urllib.error.URLError as e:
+        timed_out = isinstance(e.reason, TimeoutError)
+        return {"error": "record server not answering" if timed_out else "record server not running"}
+    except TimeoutError:
+        return {"error": "record server not answering"}
+    except (OSError, ValueError):
+        return {"error": "not a record"}
+    if not isinstance(data, dict) or data.get("error") or not (data.get("firstname") or data.get("lastname")):
+        return {"error": "not a record"}
+    summary = _record_summary(data)
+    _record_cache[url] = (time.time(), summary)
+    return summary
+
+
+def fetch_records(urls: list) -> dict:
+    """{url: summary or {"error": why}} for the record links, fetched side by side."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    urls = [u for u in dict.fromkeys(urls) if isinstance(u, str) and _RECORD_LINK_RE.fullmatch(u)]
+    if not urls:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(8, len(urls))) as pool:
+        return dict(zip(urls, pool.map(fetch_record, urls)))
 
 
 # ---------------------------------------------------------------------------
@@ -2614,6 +2717,12 @@ class Handler(SimpleHTTPRequestHandler):
                     raise ValueError("No citation key")
                 page = data.get("page")
                 self.send_json(zotero_reference_link(citekey, int(page) if page else None))
+            except Exception as e:
+                self.send_error_json(str(e))
+        elif path == "/api/records":
+            try:
+                data = self.read_body()
+                self.send_json({"records": fetch_records(data.get("urls") or [])})
             except Exception as e:
                 self.send_error_json(str(e))
         elif path == "/api/zotero-search":

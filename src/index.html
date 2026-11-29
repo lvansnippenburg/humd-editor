@@ -641,10 +641,12 @@
                     </button>
                 </div>
                 <p class="settings-hint" style="margin-top: 4px">
-                    Used by LLM search, Suggest tags, Proofread and Translate. A service on the
-                    internet (Gemini, OpenAI, …) needs an API key; a model server on this Mac (oMLX,
-                    Ollama, mlx-lm, …) keeps your text on it. With an internet service, LLM search sends
-                    it the passages of your notes that match the question.
+                    Used by LLM search and by Translate, Proofread and Suggest Tags in the Text actions
+                    menu. A service on the internet (Gemini, OpenAI, …) needs an API key; a model server
+                    on this Mac (oMLX, Ollama, mlx-lm, …) keeps your text on it. With an internet
+                    service, LLM search sends it the passages of your notes that match the question.
+                    Find in Zotero doesn't use this model: it searches through the Zotero MCP server
+                    (zotero-mcp), on this Mac.
                 </p>
 
                 <label class="settings-label" style="margin-top: 10px">Translation language</label>
@@ -657,7 +659,7 @@
                     spellcheck="false"
                 />
                 <p class="settings-hint" style="margin-top: 4px">
-                    Target language the Translate button renders into (default English).
+                    The language Translate (Text actions menu, ⌘⇧L) translates into (default English).
                 </p>
 
             </div>

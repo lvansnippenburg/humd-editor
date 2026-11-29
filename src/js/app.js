@@ -125,6 +125,7 @@ let noteIndexCache = {}; // lowercased note name -> full path, from the link ind
 let tagIndexCache = {}; // lowercased tag -> {name, count, files}, from the link index
 let untaggedCache = []; // paths of files with no tags at all, from the link index
 let backlinksCache = {}; // wikilink target name -> [source note stems], from the link index
+let recordsCache = {}; // record link (http://localhost:8081/?record=…) -> [note stems], from the link index
 let graphCleanup = null; // Cleanup function for the current graph simulation
 
 // Editor autocomplete ([[wikilinks]] and #tags)
@@ -1664,6 +1665,7 @@ async function switchToTab(tabId) {
       notes: noteIndexCache,
       tag_index: tagIndexCache,
       backlinks: backlinksCache,
+      records: recordsCache,
       vaultPath: currentVaultPath,
     };
 
@@ -1681,7 +1683,13 @@ async function switchToTab(tabId) {
     };
 
     if (graphContainer) {
-      graphCleanup = renderGraph(graphContainer, linkIndex, onDocClick, loadNoteText);
+      // Record nodes: their details come from the record server (via ours),
+      // when the node is hovered.
+      const records = {
+        load: async (urls) => (await apiPost("/api/records", { urls })).records || {},
+        open: (url) => openExternalUrl(url),
+      };
+      graphCleanup = renderGraph(graphContainer, linkIndex, onDocClick, loadNoteText, records);
     }
   } else {
     // Show document tab
@@ -4878,6 +4886,7 @@ async function buildLinkIndex() {
     tagIndexCache = index.tag_index || {};
     untaggedCache = index.untagged || [];
     backlinksCache = index.backlinks || {};
+    recordsCache = index.records || {};
     if (activeSidebarTab === "tags") buildTagsPanel();
     if (activeSidebarTab === "links") buildLinksPanel();
   } catch (error) {

@@ -865,5 +865,78 @@ class ZoteroMcpSearchTests(unittest.TestCase):
                 server.zotero_semantic_search("x")
 
 
+class RecordLinkTests(unittest.TestCase):
+    UUID = "6da6d6c5-cbca-4912-8b48-ab4ece148f43"
+
+    def test_extract_canonical_links(self):
+        text = (
+            f"[Cornelis](http://localhost:8081/?record={self.UUID}) and "
+            f"<http://127.0.0.1:8081/?x=1&record={self.UUID.upper()}&type=json>, "
+            "not https://example.org/?record=" + self.UUID
+        )
+        self.assertEqual(
+            server.extract_record_links(text), [f"http://localhost:8081/?record={self.UUID}"]
+        )
+
+    def test_summary_uses_earliest_and_latest_residence(self):
+        summary = server._record_summary({
+            "firstname": "Cornelis", "lastname": "Winckel, van", "gender": "M",
+            "residence": [
+                {"city": "Livorno", "firstseen": "1654", "lastseen": "1667"},
+                {"city": "Pisa", "firstseen": "1650", "lastseen": ""},
+            ],
+        })
+        self.assertEqual(summary, {
+            "firstname": "Cornelis", "lastname": "Winckel, van", "gender": "M",
+            "firstseen": "1650", "lastseen": "1667",
+        })
+
+    def test_fetch_adds_type_json_and_handles_failure(self):
+        url = f"http://localhost:8081/?record={self.UUID}"
+        seen = []
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({"firstname": "Cornelis", "gender": "M"}).encode()
+
+        def fake_open(u, timeout):
+            seen.append(u)
+            return Resp()
+
+        server._record_cache.clear()
+        with mock.patch.object(server.urllib.request, "urlopen", side_effect=fake_open):
+            self.assertEqual(server.fetch_records([url, url, "http://evil/"])[url]["firstname"], "Cornelis")
+        self.assertEqual(seen, [url + "&type=json"])
+        server._record_cache.clear()
+        cases = [
+            (server.urllib.error.URLError(ConnectionRefusedError()), "record server not running"),
+            (server.urllib.error.URLError(TimeoutError()), "record server not answering"),
+            (TimeoutError(), "record server not answering"),
+            (server.urllib.error.HTTPError(url, 404, "Not Found", {}, None), "record not found"),
+            (server.urllib.error.HTTPError(url, 400, "Bad Request", {}, None), "record server error 400"),
+        ]
+        for exc, why in cases:
+            with mock.patch.object(server.urllib.request, "urlopen", side_effect=exc):
+                self.assertEqual(server.fetch_records([url]), {url: {"error": why}})
+        # Failures aren't cached: a record server started later is used at once.
+        self.assertEqual(server._record_cache, {})
+        server._record_cache.clear()
+
+    def test_error_answers_with_status_200_are_not_records(self):
+        url = f"http://localhost:8081/?record={self.UUID}"
+        for body in (b'{"error": "Not found"}', b"[]", b"<html>", b'{"uuid": "x"}'):
+            resp = mock.MagicMock()
+            resp.__enter__.return_value.read.return_value = body
+            with mock.patch.object(server.urllib.request, "urlopen", return_value=resp):
+                self.assertEqual(server.fetch_record(url), {"error": "not a record"}, body)
+        server._record_cache.clear()
+
+
 if __name__ == "__main__":
     unittest.main()

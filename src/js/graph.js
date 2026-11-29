@@ -2,6 +2,9 @@
 // Documents are small circles; tags are larger nodes. Curved links show:
 // - Document -> Tag (documents tagged with that tag): dashed
 // - Document -> Document (based on wikilinks): with an arrow to the linked note
+// - Document -> Record: purple nodes for links to records in the local research
+//   database (http://localhost:8081/?record=<uuid>); hovering shows the person's
+//   name, and under it their gender and the years they were seen
 
 import { splitFrontMatter } from "/js/wysiwyg.js";
 
@@ -109,7 +112,59 @@ export function buildGraphData(linkIndex) {
     }
   }
 
+  // Create record nodes for the record links in the notes shown
+  if (linkIndex.records) {
+    for (const [url, sources] of Object.entries(linkIndex.records)) {
+      const docKeys = [...new Set(sources.map(normKey))].filter((docKey) => nodeMap.has(docKey));
+      if (docKeys.length === 0) continue;
+      const uuid = (url.match(/record=([0-9a-f-]+)/i) || [])[1] || url;
+      const node = {
+        id: `record:${url}`,
+        label: `Record ${uuid.slice(0, 8)}…`,
+        type: "record",
+        radius: 10,
+        url,
+        color: RECORD_COLOR,
+      };
+      nodes.push(node);
+      nodeMap.set(node.id, node);
+      for (const docKey of docKeys) {
+        links.push({ source: docKey, target: node.id, type: "record-link", strength: 0.7 });
+      }
+    }
+  }
+
   return { nodes, links };
+}
+
+const RECORD_COLOR = "#8e44ad";
+
+// The label of a record node, in two lines: the name ("Cornelis Winckel, van")
+// and the details ("♂ 1654–1667").
+export function recordLabel({ firstname = "", lastname = "", gender = "", firstseen = "", lastseen = "" }) {
+  const g = String(gender).trim().toLowerCase();
+  const symbol = /^(m|male|man)$/.test(g) ? "♂" : /^(f|v|female|vrouw|woman)$/.test(g) ? "♀" : "";
+  const seen = firstseen || lastseen ? `${firstseen}–${lastseen}` : "";
+  return {
+    name: [firstname, lastname].filter(Boolean).join(" ") || "(no name)",
+    details: [symbol, seen].filter(Boolean).join(" "),
+  };
+}
+
+// A node's label: its name, and for a record a second, smaller line of details.
+function setLabelText(textEl, d) {
+  const text = window.d3.select(textEl);
+  text.text(null);
+  text.append("tspan").text(d.label);
+  if (d.details) {
+    text
+      .append("tspan")
+      .attr("class", "graph-label-details")
+      .attr("x", d.x ?? 0)
+      .attr("dy", "1.3em")
+      .attr("font-size", "9px")
+      .text(d.details);
+  }
 }
 
 // The nodes within `steps` steps of `centerId`, following links in both
@@ -249,7 +304,9 @@ export function previewSentences(markdown, count = PREVIEW_SENTENCES) {
 const graphView = { tag: "", steps: 2 };
 
 // loadNoteText(id) gives a promise for a note's Markdown, for its preview.
-export function renderGraph(container, linkIndex, onDocumentClick, loadNoteText) {
+// `records`: {load(urls) -> promise of {url: summary or {error}}, open(url)}, for
+// the record nodes; a record is loaded when its node is hovered.
+export function renderGraph(container, linkIndex, onDocumentClick, loadNoteText, records) {
   if (!window.d3) {
     console.error("d3.js not loaded");
     return;
@@ -352,13 +409,43 @@ export function renderGraph(container, linkIndex, onDocumentClick, loadNoteText)
 
   container.appendChild(controls);
 
+  // A record's details are fetched only when its node is hovered, as the record
+  // server can be slow: once found they are kept on the node (for redraws too);
+  // a failure isn't, so the next hover tries again.
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  const pendingRecords = new Map(); // url -> promise
+  const loadRecord = (d) => {
+    const node = nodeById.get(d.id);
+    if (node.loaded || !records?.load) return null;
+    if (!pendingRecords.has(node.url)) {
+      const request = records
+        .load([node.url])
+        .then((found) => {
+          const summary = found[node.url];
+          if (summary && !summary.error) {
+            const { name, details } = recordLabel(summary);
+            Object.assign(node, { label: name, details, loaded: true });
+            return { label: name, details, loaded: true };
+          }
+          return { details: summary?.error || "not available" };
+        })
+        .catch((err) => {
+          console.warn("Could not load the record:", err);
+          return { details: "not available" };
+        })
+        .finally(() => pendingRecords.delete(node.url));
+      pendingRecords.set(node.url, request);
+    }
+    return pendingRecords.get(node.url);
+  };
+
   let stopDrawing = null;
   const draw = () => {
     stopDrawing?.();
     const shown = graphView.tag
       ? graphNeighbourhood(nodes, links, graphView.tag, graphView.steps)
       : { nodes: nodes.map((n) => ({ ...n })), links: links.map((l) => ({ ...l })) };
-    stopDrawing = drawGraph(container, shown, graphView.tag, onDocumentClick, loadNoteText, {
+    stopDrawing = drawGraph(container, shown, graphView.tag, onDocumentClick, loadNoteText, records, loadRecord, {
       zoomInBtn,
       zoomOutBtn,
       fitBtn,
@@ -395,6 +482,8 @@ function drawGraph(
   centerId,
   onDocumentClick,
   loadNoteText,
+  records,
+  loadRecord,
   { zoomInBtn, zoomOutBtn, fitBtn },
 ) {
   container.querySelector("svg")?.remove();
@@ -449,8 +538,8 @@ function drawGraph(
     .enter()
     .append("path")
     .attr("fill", "none")
-    .attr("stroke", (d) => (d.type === "tag-link" ? "#999" : DOCUMENT_LINK_COLOR))
-    .attr("stroke-width", (d) => (d.type === "tag-link" ? 1 : 2))
+    .attr("stroke", (d) => (d.type === "tag-link" ? "#999" : d.type === "record-link" ? RECORD_COLOR : DOCUMENT_LINK_COLOR))
+    .attr("stroke-width", (d) => (d.type === "tag-link" ? 1 : d.type === "record-link" ? 1.5 : 2))
     .attr("stroke-dasharray", (d) => (d.type === "tag-link" ? "4,4" : "none"))
     .attr("opacity", LINK_OPACITY)
     .style("transition", "opacity 0.15s");
@@ -481,7 +570,10 @@ function drawGraph(
     })
     .attr("opacity", NODE_OPACITY)
     .style("transition", "opacity 0.15s")
-    .style("cursor", (d) => (d.type === "document" ? "pointer" : "default"));
+    .style("cursor", (d) => (d.type === "document" || d.type === "record" ? "pointer" : "default"));
+
+  // Always labelled: the centred node. Tags and records show theirs on hover.
+  const labelShown = (d) => d === centerNode;
 
   // Add labels (shown on hover)
   const labels = g
@@ -490,15 +582,31 @@ function drawGraph(
     .data(nodes)
     .enter()
     .append("text")
+    .attr("class", "graph-label")
     .attr("text-anchor", "middle")
-    .attr("dy", (d) => (d === centerNode ? `${d.radius + 12}px` : "0.3em"))
+    .attr("dy", (d) => (labelShown(d) || d.type === "record" ? `${d.radius + 12}px` : "0.3em"))
     .attr("font-size", "11px")
     .attr("pointer-events", "none")
-    .attr("opacity", (d) => (d === centerNode ? 1 : 0))
-    .text((d) => d.label)
+    .attr("opacity", (d) => (labelShown(d) ? 1 : 0))
+    .each(function (d) {
+      setLabelText(this, d);
+    })
     .style("fill", "var(--text-primary)");
 
   const preview = createNotePreview(container, loadNoteText);
+
+  // A hovered record: fetch its details (once), showing "loading…" meanwhile.
+  const labelOf = (d) => labels.filter((node) => node === d).node();
+  const showRecord = (d) => {
+    const request = loadRecord?.(d);
+    if (!request) return;
+    d.details = "loading…";
+    setLabelText(labelOf(d), d);
+    request.then((info) => {
+      Object.assign(d, info);
+      setLabelText(labelOf(d), d);
+    });
+  };
 
   // Fade everything that isn't connected to the node.
   const fadeAround = (d) => {
@@ -522,30 +630,34 @@ function drawGraph(
   nodeElements
     .on("mouseenter", (event, d) => {
       fadeAround(d);
-      labels.attr("opacity", (node) => ((node === d && d.type === "tag") || node === centerNode ? 1 : 0));
+      labels.attr("opacity", (node) => ((node === d && d.type !== "document") || labelShown(node) ? 1 : 0));
       if (d.type === "document") preview.show(d, event);
+      if (d.type === "record") showRecord(d);
     })
     .on("mousemove", (event) => preview.move(event))
     .on("mouseleave", () => {
       clearFade();
-      labels.attr("opacity", (node) => (node === centerNode ? 1 : 0));
+      labels.attr("opacity", (node) => (labelShown(node) ? 1 : 0));
       preview.hide();
     });
 
-  // Command+click or a double-click opens a document (a regular click can
-  // start a drag).
+  // Command+click or a double-click opens a document, or a record in the
+  // browser (a regular click can start a drag).
+  const open = (d) => {
+    if (d.type === "document" && onDocumentClick) onDocumentClick(d.id);
+    else if (d.type === "record" && records?.open) records.open(d.url);
+    else return false;
+    return true;
+  };
   nodeElements.on("click", (event, d) => {
-    if ((event.metaKey || event.ctrlKey) && d.type === "document" && onDocumentClick) {
-      event.preventDefault();
-      onDocumentClick(d.id);
-    }
+    if ((event.metaKey || event.ctrlKey) && open(d)) event.preventDefault();
   });
   nodeElements.on("dblclick", (event, d) => {
-    if (d.type !== "document" || !onDocumentClick) return;
+    if (d.type !== "document" && d.type !== "record") return;
     event.preventDefault();
     event.stopPropagation(); // keep it from the zoom on double-click
     preview.hide();
-    onDocumentClick(d.id);
+    open(d);
   });
 
   // Add drag behavior to nodes
@@ -634,6 +746,7 @@ function drawGraph(
     nodeElements.attr("cx", (d) => d.x).attr("cy", (d) => d.y);
 
     labels.attr("x", (d) => d.x).attr("y", (d) => d.y);
+    labels.select("tspan.graph-label-details").attr("x", (d) => d.x);
   };
   simulation.on("tick", updatePositions);
 
