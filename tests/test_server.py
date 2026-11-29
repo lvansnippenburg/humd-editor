@@ -799,5 +799,71 @@ class ParseJsonListTests(unittest.TestCase):
             server._parse_suggestions("Looks fine to me")
 
 
+ZOTERO_MCP_ANSWER = """# Semantic Search Results for 'teaching languages'
+
+Found 2 similar items:
+
+## 1. Methods and Masters: Multilingual Teaching
+**Type:** journalArticle
+**Item Key:** 8TBKC5T9
+**Date:** 2017
+**Authors:** Swiggers, Pierre; Rooy, Raf van
+**Relevance:** -0.264
+**Location:** p. 12, passage 3/40
+**Matched Passage:** the teaching of *foreign* languages in Flanders.
+
+## CAUCE.
+
+**Note:** not a field
+**Abstract:** In 16th-century Flanders...
+**Tags:** `/unread`
+
+## 2. Early Modern Language Associations
+**Type:** journalArticle
+**Item Key:** 4SC4G3WX
+**Date:** No date
+**Authors:** Koch, Robin
+**Relevance:** -0.420
+**Matched Passage:** Societies and guilds
+"""
+
+
+class ZoteroMcpSearchTests(unittest.TestCase):
+    def test_parse_markdown_answer(self):
+        r = server.parse_zotero_semantic_results(ZOTERO_MCP_ANSWER)
+        self.assertEqual([x["itemKey"] for x in r], ["8TBKC5T9", "4SC4G3WX"])
+        self.assertEqual(r[0]["title"], "Methods and Masters: Multilingual Teaching")
+        self.assertEqual(r[0]["year"], 2017)
+        self.assertEqual(r[0]["page"], 12)
+        self.assertAlmostEqual(r[0]["relevance"], -0.264)
+        # The passage keeps its own headings and "**X:**" lines, up to Abstract.
+        self.assertIn("## CAUCE.", r[0]["passage"])
+        self.assertIn("not a field", r[0]["passage"])
+        self.assertNotIn("16th-century", r[0]["passage"])
+        self.assertIsNone(r[1]["year"])
+        self.assertIsNone(r[1]["page"])
+        self.assertEqual(r[1]["passage"], "Societies and guilds")
+
+    def test_search_retries_first_error_and_adds_citekeys(self):
+        answers = iter(["Error in semantic search: '/x/chroma_db'", ZOTERO_MCP_ANSWER])
+        with mock.patch.object(server._zotero_mcp, "call_tool", side_effect=lambda *a: next(answers)), \
+                mock.patch.object(server, "_bbt_citation_keys", return_value={"8TBKC5T9": "swiggers2017"}):
+            res = server.zotero_semantic_search("teaching languages")
+        self.assertIsNone(res["warning"])
+        first = res["results"][0]
+        self.assertEqual(first["citekey"], "swiggers2017")
+        self.assertIsNone(res["results"][1]["citekey"])
+        self.assertEqual(first["selectUrl"], "zotero://select/library/items/8TBKC5T9")
+        self.assertNotIn("*", first["snippet"])
+        self.assertNotIn("##", first["snippet"])
+
+    def test_no_results_and_errors(self):
+        with mock.patch.object(server._zotero_mcp, "call_tool", return_value="No semantically similar items found for query: 'x'"):
+            self.assertEqual(server.zotero_semantic_search("x")["results"], [])
+        with mock.patch.object(server._zotero_mcp, "call_tool", return_value="Semantic search error: no database"):
+            with self.assertRaisesRegex(RuntimeError, "no database"):
+                server.zotero_semantic_search("x")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 """humd-editor local server — pure Python standard library, no external deps."""
 
 import argparse
+import atexit
 import difflib
 import hashlib
 import json
@@ -791,15 +792,19 @@ def tag_suggestion_request(vault: str, data: dict) -> tuple[list, dict]:
 
 
 # ---------------------------------------------------------------------------
-# ZotSeek: semantic search in the Zotero library
+# Zotero: semantic search in the library through the Zotero MCP server
 # ---------------------------------------------------------------------------
 #
-# ZotSeek (a Zotero plugin) serves an MCP endpoint inside Zotero's local HTTP
-# server; its `search` tool returns papers with the best-matching passage. The
-# results carry Zotero item keys, which Better BibTeX's JSON-RPC API turns into
+# The Zotero MCP server (zotero-mcp, https://github.com/54yyyu/zotero-mcp,
+# installed e.g. with https://github.com/ehawkin/zotero-mcp-setup) is a local
+# program speaking MCP over stdin/stdout. Its `zotero_semantic_search` tool
+# searches the library's embedding index (~/.config/zotero-mcp/chroma_db) and
+# answers in Markdown, with each paper's Zotero item key and the best-matching
+# passage. Better BibTeX's JSON-RPC API inside Zotero turns the item keys into
 # the citation keys used in documents ([@key]).
 
 ZOTERO_BASE = "http://127.0.0.1:23119"
+
 
 
 def _zotero_post(path: str, payload: dict, timeout: int = 60) -> dict:
@@ -823,35 +828,207 @@ def _zotero_post(path: str, payload: dict, timeout: int = 60) -> dict:
     return json.loads(body)
 
 
-def _zotseek_call(tool: str, arguments: dict) -> dict:
-    """Call a ZotSeek MCP tool; returns the tool's JSON result."""
-    msg = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {"name": tool, "arguments": arguments},
-    }
+class ZoteroMcpError(RuntimeError):
+    pass
+
+
+def _zotero_mcp_command() -> tuple[list, dict]:
+    """The command (and extra environment) that starts the Zotero MCP server.
+
+    Taken from, in order: $HUMD_ZOTERO_MCP (a command line); the "zotero"
+    server in Claude Desktop's configuration, so the editor runs it exactly as
+    Claude does; ~/.local/bin/zotero-mcp (where the installer puts it); PATH."""
+    if os.environ.get("HUMD_ZOTERO_MCP"):
+        import shlex
+
+        return shlex.split(os.environ["HUMD_ZOTERO_MCP"]), {"ZOTERO_LOCAL": "true"}
+    claude_config = Path.home() / "Library/Application Support/Claude/claude_desktop_config.json"
     try:
-        data = _zotero_post("/zotseek/mcp", msg)
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            raise RuntimeError(
-                "ZotSeek was not found in Zotero. Install the ZotSeek plugin and "
-                "enable its MCP server in ZotSeek's preferences."
+        servers = json.loads(claude_config.read_text("utf-8")).get("mcpServers") or {}
+        for name, entry in servers.items():
+            cmd = entry.get("command") or ""
+            if name.lower() == "zotero" or "zotero-mcp" in os.path.basename(cmd):
+                if cmd:
+                    return [cmd, *(entry.get("args") or [])], dict(entry.get("env") or {})
+    except (OSError, ValueError, AttributeError):
+        pass
+    for cand in (Path.home() / ".local/bin/zotero-mcp", shutil.which("zotero-mcp")):
+        if cand and os.access(cand, os.X_OK):
+            return [str(cand)], {"ZOTERO_LOCAL": "true"}
+    raise ZoteroMcpError(
+        "The Zotero MCP server (zotero-mcp) was not found. Install it, e.g. with "
+        "https://github.com/ehawkin/zotero-mcp-setup, and build its search "
+        "database (zotero-mcp update-db --fulltext)."
+    )
+
+
+class ZoteroMcpClient:
+    """One long-running Zotero MCP server process, spoken to over stdio.
+
+    Starting the server loads the embedding model, so the process is kept
+    between searches and stopped after IDLE_SECONDS without one (it holds
+    the model in memory). Calls are serialised: MCP over stdio is one pipe."""
+
+    IDLE_SECONDS = 15 * 60
+
+    def __init__(self):
+        self._proc = None
+        self._buf = b""
+        self._next_id = 1
+        self._lock = threading.Lock()
+        self._idle_timer = None
+
+    def call_tool(self, name: str, arguments: dict, timeout: float = 180) -> str:
+        """Run an MCP tool; returns its text result (raises on errors)."""
+        with self._lock:
+            if self._idle_timer:
+                self._idle_timer.cancel()
+            try:
+                if not self._alive():
+                    self._start()
+                result = self._request("tools/call", {"name": name, "arguments": arguments}, timeout)
+            except ZoteroMcpError:
+                self._stop()
+                raise
+            finally:
+                self._idle_timer = threading.Timer(self.IDLE_SECONDS, self.close)
+                self._idle_timer.daemon = True
+                self._idle_timer.start()
+        text = "".join(c.get("text", "") for c in result.get("content") or [] if c.get("type") == "text")
+        if result.get("isError"):
+            raise ZoteroMcpError(f"Zotero MCP: {text or 'the tool failed'}")
+        return text
+
+    def close(self):
+        with self._lock:
+            self._stop()
+
+    def _alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _start(self):
+        cmd, extra_env = _zotero_mcp_command()
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env={**os.environ, **extra_env},
             )
-        raise RuntimeError(f"ZotSeek error {e.code}: {e.read().decode('utf-8', 'replace')[:300]}")
-    except urllib.error.URLError:
-        raise RuntimeError("Zotero is not running. Start Zotero (with ZotSeek) and try again.")
-    if data.get("error"):
-        raise RuntimeError(f"ZotSeek: {data['error'].get('message', data['error'])}")
-    result = data.get("result") or {}
-    text = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
-    if result.get("isError"):
-        raise RuntimeError(f"ZotSeek: {text or 'search failed'}")
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        raise RuntimeError(f"Unexpected answer from ZotSeek: {text[:300]}")
+        except OSError as e:
+            raise ZoteroMcpError(f"Couldn't start the Zotero MCP server ({cmd[0]}): {e}")
+        self._buf = b""
+        self._request(
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "humd-editor", "version": "1"},
+            },
+            timeout=120,
+        )
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def _stop(self):
+        if self._idle_timer:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+        proc, self._proc = self._proc, None
+        if proc and proc.poll() is None:
+            try:
+                proc.stdin.close()
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
+
+    def _send(self, msg: dict):
+        try:
+            self._proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+            self._proc.stdin.flush()
+        except OSError:
+            raise ZoteroMcpError("The Zotero MCP server stopped unexpectedly.")
+
+    def _request(self, method: str, params: dict, timeout: float) -> dict:
+        import select
+
+        msg_id = self._next_id
+        self._next_id += 1
+        self._send({"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params})
+        deadline = time.monotonic() + timeout
+        fd = self._proc.stdout.fileno()
+        while True:
+            # Answer lines; anything else (notifications, log messages) is skipped.
+            while b"\n" in self._buf:
+                line, self._buf = self._buf.split(b"\n", 1)
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == msg_id:
+                    if msg.get("error"):
+                        err = msg["error"]
+                        raise ZoteroMcpError(f"Zotero MCP: {err.get('message', err)}")
+                    return msg.get("result") or {}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ZoteroMcpError("The Zotero MCP server did not answer in time.")
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if ready:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    raise ZoteroMcpError("The Zotero MCP server stopped unexpectedly.")
+                self._buf += chunk
+
+
+_zotero_mcp = ZoteroMcpClient()
+atexit.register(_zotero_mcp.close)
+
+
+_ZMCP_ITEM = re.compile(r"^## \d+\. (.*)\n(?=\*\*Type:\*\* )", re.M)
+_ZMCP_FIELD = re.compile(r"^\*\*([A-Z][\w ]*):\*\* ?", re.M)
+
+
+def parse_zotero_semantic_results(text: str) -> list:
+    """Read the papers out of zotero_semantic_search's Markdown answer.
+
+    Each paper is a "## N. Title" heading followed by "**Field:** value"
+    lines (Type, Item Key, Date, Authors, Relevance, Location, Matched
+    Passage, Abstract, Tags). The passage may span several lines and contain
+    Markdown of its own, so a field runs until the next field line."""
+    heads = list(_ZMCP_ITEM.finditer(text))
+    out = []
+    for i, head in enumerate(heads):
+        body = text[head.end() : heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+        fields = {}
+        marks = list(_ZMCP_FIELD.finditer(body))
+        for j, m in enumerate(marks):
+            if m.group(1) in fields:
+                continue
+            # The passage is cut off at a later field only if that line is a
+            # field this tool writes after it; other "**X:**" lines are text.
+            end = len(body)
+            for nxt in marks[j + 1 :]:
+                if nxt.group(1) in ("Abstract", "Tags", "Status", "Error") or m.group(1) != "Matched Passage":
+                    end = nxt.start()
+                    break
+            fields[m.group(1)] = body[m.end() : end].strip()
+        try:
+            relevance = float(fields.get("Relevance", ""))
+        except ValueError:
+            relevance = None
+        page = re.search(r"\bp\. (\d+)", fields.get("Location", ""))
+        year = re.search(r"\b(\d{4})\b", fields.get("Date", ""))
+        out.append({
+            "itemKey": fields.get("Item Key") or None,
+            "title": head.group(1).strip(),
+            "authors": fields.get("Authors", ""),
+            "year": int(year.group(1)) if year else None,
+            "passage": fields.get("Matched Passage", ""),
+            "page": int(page.group(1)) if page else None,
+            "relevance": relevance,
+        })
+    return out
 
 
 def _bbt_citation_keys(item_keys: list) -> dict:
@@ -910,40 +1087,43 @@ def zotero_reference_link(citekey: str, page: int | None = None) -> dict:
     return {"url": f"{pdf['open']}?page={max(1, page + offset)}", "note": note}
 
 
-def zotseek_search(query: str, max_results: int = 10) -> dict:
-    found = _zotseek_call(
-        "search", {"query": query, "max_results": max_results, "granularity": "papers"}
-    )
-    # ZotSeek ranks by `score` (semantic + keyword fused); it's rounded, so
-    # break ties with the semantic similarity.
-    results = sorted(
-        found.get("results") or [],
-        key=lambda r: (-(r.get("score") or 0), -(r.get("semanticScore") or 0)),
-    )
+def zotero_semantic_search(query: str, max_results: int = 10) -> dict:
+    args = {"query": query, "limit": max_results}
+    text = _zotero_mcp.call_tool("zotero_semantic_search", args)
+    if text.startswith("Error in semantic search:"):
+        # The server's first search after starting can fail while its search
+        # database is still opening; the second one works.
+        text = _zotero_mcp.call_tool("zotero_semantic_search", args)
+    if text.startswith("No semantically similar items found"):
+        return {"results": [], "warning": None}
+    if text.startswith(("Error", "Semantic search error", "Semantic search is not available")):
+        raise RuntimeError(f"Zotero MCP: {text.strip()[:400]}")
+    results = parse_zotero_semantic_results(text)
+    if not results and not text.startswith("# Semantic Search Results"):
+        raise RuntimeError(f"Unexpected answer from the Zotero MCP server: {text[:300]}")
     warning = None
-    keys = [r["itemKey"] for r in results if r.get("itemKey")]
+    keys = [r["itemKey"] for r in results if r["itemKey"]]
     try:
         citekeys = _bbt_citation_keys(keys) if keys else {}
     except Exception:
         citekeys = {}
-        warning = "Better BibTeX not reachable: citation keys unavailable, so Cite is disabled."
+        warning = "Better BibTeX not reachable (is Zotero running?): citation keys unavailable, so Cite is disabled."
     out = []
     for r in results:
-        chunk = r.get("matchedChunk") or {}
-        links = r.get("links") or {}
+        # The passage is extracted text with Markdown in it (headings, *emphasis*).
+        passage = re.sub(r"(?m)^#{1,6}\s+", "", r["passage"])
+        passage = re.sub(r"\s+", " ", re.sub(r"[*_]{1,3}(?=\S)|(?<=\S)[*_]{1,3}", "", passage)).strip()
         out.append({
-            "itemKey": r.get("itemKey"),
-            "citekey": citekeys.get(r.get("itemKey")),
-            "title": r.get("title") or "",
-            "authors": r.get("authors") or "",
-            "year": r.get("year"),
-            "snippet": chunk.get("snippet") or "",
-            "page": chunk.get("page"),
-            "fromFullText": chunk.get("textSource") == "content",
-            "similarity": r.get("semanticScore"),
-            "keywordMatch": r.get("keywordScore") is not None,
-            "selectUrl": links.get("select"),
-            "pdfUrl": links.get("openPdf"),
+            "itemKey": r["itemKey"],
+            "citekey": citekeys.get(r["itemKey"]),
+            "title": r["title"],
+            "authors": r["authors"],
+            "year": r["year"],
+            "snippet": passage,
+            "page": r["page"],
+            # The score is 1 − cosine distance between query and passage.
+            "similarity": r["relevance"],
+            "selectUrl": f"zotero://select/library/items/{r['itemKey']}" if r["itemKey"] else None,
         })
     return {"results": out, "warning": warning}
 
@@ -2436,13 +2616,13 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_json(zotero_reference_link(citekey, int(page) if page else None))
             except Exception as e:
                 self.send_error_json(str(e))
-        elif path == "/api/zotseek-search":
+        elif path == "/api/zotero-search":
             try:
                 data = self.read_body()
                 query = (data.get("query") or "").strip()
                 if not query:
                     raise ValueError("Select a sentence to search for")
-                self.send_json(zotseek_search(query))
+                self.send_json(zotero_semantic_search(query))
             except Exception as e:
                 self.send_error_json(str(e))
 

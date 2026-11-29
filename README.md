@@ -34,14 +34,14 @@ python3 server/desktop.py
 
 **Building the app** needs PyInstaller and pywebview in the same Python; `./build_app.sh` finds a suitable Python or creates a build environment. See the comments at the top of `build_app.sh`.
 
-## ZotSeek (optional)
+## Find in Zotero (optional)
 
-The **ZotSeek** text action finds sources in your Zotero library for a selected sentence and inserts the citation (see [Help.md](src/help.md#zotseek-find-sources-in-zotero)). It needs, in Zotero:
+The **Find in Zotero** text action finds sources in your Zotero library for a selected sentence and inserts the citation (see [Help.md](src/help.md#find-in-zotero)); the LLM search can list sources from Zotero too. It needs:
 
-- the ZotSeek plugin, with its library indexed and its MCP server enabled in ZotSeek's preferences (the editor calls `http://localhost:23119/zotseek/mcp`), and
-- [Better BibTeX](https://retorque.re/zotero-better-bibtex/), which turns Zotero items into citation keys (also used by the `@` citation picker).
+- the Zotero MCP server, [zotero-mcp](https://github.com/54yyyu/zotero-mcp) (installed e.g. with [zotero-mcp-setup](https://github.com/ehawkin/zotero-mcp-setup)), with its semantic search database built (`zotero-mcp update-db --fulltext`). The editor runs it over stdio, with the command and environment of the `zotero` server in Claude Desktop's configuration; otherwise `~/.local/bin/zotero-mcp` or `zotero-mcp` on the PATH. Set `HUMD_ZOTERO_MCP` to another command line to override this;
+- [Better BibTeX](https://retorque.re/zotero-better-bibtex/) in Zotero, which turns Zotero items into citation keys (also used by the `@` citation picker).
 
-Nothing else has to be installed in the editor, and all searching happens locally in Zotero.
+All searching happens locally.
 
 ## AI (optional)
 

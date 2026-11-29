@@ -189,7 +189,7 @@ Finds every note in your vault containing the text you type (case-insensitive), 
 
 Ask a question in your own words — for example *"Why did the glassmakers move to Murano?"* — and press `Enter`. The passages from your notes that best match the question are found, and the [AI model](#ai-assistance) reads them and writes an answer, citing its sources as `[note.md:12]`. Click a citation, or one of the **Sources** listed under the answer, to open the note at that line. Your notes are never changed. With a model server on your Mac (oMLX, Ollama) nothing leaves your computer; with a service on the internet, the matching passages are sent to it.
 
-**Also search Zotero (ZotSeek)**, the option under the buttons, sends the same question to your Zotero library as well (see [ZotSeek](#zotseek-find-sources-in-zotero)). The matching publications are listed under **Zotero (ZotSeek)**, below the answer; they appear even when the AI model isn't available. Their **Cite** button inserts the citation at the cursor in the editor. Turn the option off to search only your notes; the choice is remembered.
+**Also search Zotero**, the option under the buttons, sends the same question to your Zotero library as well (see [Find in Zotero](#find-in-zotero)). The matching publications are listed under **Zotero**, below the answer; they appear even when the AI model isn't available. Their **Cite** button inserts the citation at the cursor in the editor. Turn the option off to search only your notes; the choice is remembered.
 
 How it finds passages: keyword matching (good for names and exact terms) combined with *semantic* matching, which also finds passages that say the same thing in other words, in several languages. The model only uses those passages: if they don't contain the answer, it says so — which means the retrieved passages lack it, not necessarily your notes.
 
@@ -229,6 +229,12 @@ The instructions given to the model are in `PROOFREAD_SYSTEM.md` (`PROOFREAD_SYS
 ### Translate
 
 Click the **Translate** button (or press `⌘⇧L`) to translate the whole document, or select some text first to translate just that part. The target language is set under **Settings → AI** (default English). Translations appear in the same side panel as proofread suggestions; click **Apply** to replace a passage with its translation, which closes the panel. Markdown syntax is left untranslated.
+
+### Find in Zotero
+
+Select a sentence and choose **Find in Zotero** in the **Text actions** menu (the **⋯** button in the toolbar) to find publications in your Zotero library that are close to it in meaning. They appear in the side panel, best match first. Each shows its author, year, citation key, a relevance score and the passage that matches best (with its PDF page when known). **Cite** puts `[@key]` at the end of the sentence, before its closing punctuation; cite several to build one citation (`[@a; @b]`). **Zotero Item** shows the publication in Zotero.
+
+This uses the Zotero MCP server ([zotero-mcp](https://github.com/54yyyu/zotero-mcp), installed e.g. with [zotero-mcp-setup](https://github.com/ehawkin/zotero-mcp-setup)) and its semantic search database; the editor starts the server itself, the same way Claude Desktop does. Build or update the database with `zotero-mcp update-db --fulltext`. Citation keys come from Better BibTeX, so Zotero must be running for **Cite**. The first search takes a few seconds while the server starts; it stops again after 15 minutes without a search.
 
 ### Suggest tags
 

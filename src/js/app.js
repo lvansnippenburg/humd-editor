@@ -2194,7 +2194,7 @@ function richSelectionToSource(handle) {
   return { start, end };
 }
 
-// The text an action (proofread, translate, ZotSeek) works on: the selection,
+// The text an action (proofread, translate, Find in Zotero) works on: the selection,
 // or the whole document if nothing is selected, as a range of the Markdown
 // source; `text` is what was selected. Null (with a message) if a selection
 // in the formatted view can't be found in the Markdown.
@@ -3466,7 +3466,7 @@ function showEditorActionsMenu(x, y) {
     { label: "Translate", shortcut: "⌘⇧L", action: runTranslate },
     { label: "Proofread", shortcut: "⌘⇧P", action: runProofread },
     { label: "Suggest Tags", shortcut: "⌘⇧G", action: runSuggestTags },
-    { label: "ZotSeek", action: runZotSeek },
+    { label: "Find in Zotero", action: runZotSeek },
     { label: "Insert Comment", shortcut: "⌘⇧M", action: insertComment },
     null,
     { label: "Change Case", action: toggleSelectionCase },
@@ -5026,7 +5026,7 @@ function switchSidebarTab(tab) {
 
 let searchDebounceTimer = null;
 let searchMode = "words"; // "words" (live substring search) | "llm" (ask on Enter)
-let searchZotero = true; // LLM mode: also ask ZotSeek for sources in Zotero
+let searchZotero = true; // LLM mode: also look for sources in Zotero
 
 function onSearchInput() {
   if (searchMode !== "words") return;
@@ -5071,7 +5071,7 @@ async function onSearchZoteroChange(e) {
 
 let llmPollGen = 0;
 let lastLlmJob = null; // last status from the server, re-rendered with the Zotero results
-// ZotSeek results for the last question:
+// Zotero results for the last question:
 // { query, state: "loading" | "done" | "error", results, error }
 let llmZotero = null;
 
@@ -5101,13 +5101,13 @@ async function runLlmSearch() {
   pollLlmSearch();
 }
 
-// Ask ZotSeek for sources on the same question; shown below the answer.
+// Ask Zotero (semantic search) for sources on the same question; shown below the answer.
 async function runLlmZoteroSearch(query) {
   const entry = { query, state: "loading", results: [], error: "" };
   llmZotero = entry;
   if (searchMode === "llm") renderLlmJob(lastLlmJob);
   try {
-    const res = await apiPost("/api/zotseek-search", { query });
+    const res = await apiPost("/api/zotero-search", { query });
     entry.results = res.results;
     entry.state = "done";
   } catch (error) {
@@ -5176,13 +5176,13 @@ function renderLlmJob(job) {
   renderLlmZotero(results);
 }
 
-// Sources from Zotero (ZotSeek) for the same question.
+// Sources from Zotero for the same question.
 function renderLlmZotero(results) {
   const z = llmZotero;
   if (!z || (lastLlmJob && lastLlmJob.query && lastLlmJob.query !== z.query)) return;
   const head = document.createElement("li");
   head.className = "llm-sources-head";
-  head.textContent = "Zotero (ZotSeek)";
+  head.textContent = "Zotero";
   results.appendChild(head);
   if (z.state !== "done" || !z.results.length) {
     const li = document.createElement("li");
@@ -6657,7 +6657,7 @@ async function addTagsToNote(path, tags) {
 
 // ===== PROOFREADING =====
 
-// The shared suggestion panel (Proofread, Translate, ZotSeek): show it for
+// The shared suggestion panel (Proofread, Translate, Find in Zotero): show it for
 // `mode` with a loading message, emptied of a previous run's results.
 function openSuggestionPanel({ mode, title, scope, loading }) {
   const panel = document.getElementById("proofread-panel");
@@ -6811,7 +6811,7 @@ const PROOFREAD_TYPE_LABELS = {
   structure: "Structure (PEE)",
 };
 
-// ===== ZOTSEEK (semantic search in the Zotero library) =====
+// ===== FIND IN ZOTERO (semantic search through the Zotero MCP server) =====
 
 // Where Cite inserts: the searched sentence without its closing punctuation
 // (which is where the citation goes, so the anchor survives inserting it).
@@ -6849,12 +6849,12 @@ async function runZotSeek() {
   zotseekAnchor = { text: selected.replace(/[\s.,;:!?]+$/, ""), start: sel.start };
   openSuggestionPanel({
     mode: "zotseek",
-    title: "ZotSeek",
+    title: "Find in Zotero",
     scope: `Sources for: “${query.length > 80 ? query.slice(0, 80) + "…" : query}”`,
     loading: "Searching your Zotero library…",
   });
   try {
-    const res = await apiPost("/api/zotseek-search", { query });
+    const res = await apiPost("/api/zotero-search", { query });
     if (res.warning) showStatus(res.warning, true);
     const list = document.getElementById("proofread-list");
     for (const r of res.results) list.appendChild(buildZotSeekItem(r));
@@ -6865,23 +6865,18 @@ async function runZotSeek() {
 }
 
 // `cite(citekey)` inserts the citation and returns true if it did: after the
-// searched sentence (ZotSeek action) or at the cursor (Search panel).
+// searched sentence (Find in Zotero action) or at the cursor (Search panel).
 function buildZotSeekItem(r, cite = insertZotSeekCitation) {
   const li = document.createElement("li");
   li.className = "zotseek-item";
   const who = [r.authors, r.year].filter(Boolean).join(" ");
-  // Semantic similarity (0–1) between the sentence and the matching passage.
-  const sim = typeof r.similarity === "number" ? r.similarity : null;
+  // Relevance from the Zotero MCP server's semantic search (1 − distance between
+  // the embeddings): only meaningful relative to the other results.
+  const rel = typeof r.similarity === "number" ? r.similarity : null;
   const score =
-    sim === null && !r.keywordMatch
+    rel === null
       ? ""
-      : `<div class="zotseek-score" title="Similarity in meaning between your sentence and the passage (0–1); results are ranked by ZotSeek, combining meaning and keyword matches">` +
-        (sim !== null
-          ? `<span class="zotseek-bar"><span style="width:${Math.round(Math.min(1, Math.max(0, sim)) * 100)}%"></span></span>` +
-            `similarity ${sim.toFixed(2)}`
-          : "") +
-        (r.keywordMatch ? `<span class="zotseek-kw">keyword match</span>` : "") +
-        `</div>`;
+      : `<div class="zotseek-score" title="How close in meaning the passage is to your text: higher is closer. The results are ordered by it; the number itself only means something compared with the other results.">relevance ${rel.toFixed(2)}</div>`;
   const snippet = r.snippet.length > 300 ? r.snippet.slice(0, 300) + "…" : r.snippet;
   li.innerHTML =
     `<div class="zotseek-title">${escapeHtml(r.title || "(untitled)")}</div>` +
@@ -6889,7 +6884,7 @@ function buildZotSeekItem(r, cite = insertZotSeekCitation) {
     (r.citekey ? ` · <code>@${escapeHtml(r.citekey)}</code>` : "") +
     `</div>` +
     score +
-    (r.fromFullText && snippet
+    (snippet
       ? `<div class="zotseek-snippet">${escapeHtml(snippet)}` +
         (r.page ? ` <span class="zotseek-page">(PDF p. ${r.page})</span>` : "") +
         `</div>`
@@ -6897,13 +6892,11 @@ function buildZotSeekItem(r, cite = insertZotSeekCitation) {
     `<div class="proofread-actions">` +
     `<button type="button" class="proofread-apply zs-cite"${r.citekey ? "" : " disabled title='No Better BibTeX citation key'"}>Cite</button>` +
     (r.selectUrl ? ` <button type="button" class="proofread-apply zs-open">Zotero Item</button>` : "") +
-    (r.pdfUrl ? ` <button type="button" class="proofread-apply zs-pdf">PDF</button>` : "") +
     `</div>`;
   li.querySelector(".zs-cite").addEventListener("click", (e) => {
     if (cite(r.citekey)) e.target.textContent = "Cited ✓";
   });
   li.querySelector(".zs-open")?.addEventListener("click", () => openExternalUrl(r.selectUrl));
-  li.querySelector(".zs-pdf")?.addEventListener("click", () => openExternalUrl(r.pdfUrl));
   return li;
 }
 
