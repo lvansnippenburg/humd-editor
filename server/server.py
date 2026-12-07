@@ -1895,6 +1895,17 @@ def proofread_text(text: str) -> list:
     return ai_jobs.run("proofread", work, step=None, answer="")
 
 
+# Added to the prompt for a short selection: a word or two is easily taken for
+# the target language (names, words shared by several languages), and the user
+# selected it to have it translated.
+_SHORT_TRANSLATION_NOTE = (
+    "\n\nThe text is a short selection (a word or a few words) that the user "
+    "wants translated. Translate it as a word or phrase of its own language, "
+    "even if it looks like, or also exists in, {{TARGET_LANGUAGE}}. Treat it as "
+    "already in {{TARGET_LANGUAGE}} only if it is unmistakably {{TARGET_LANGUAGE}}."
+)
+
+
 def translate_text(text: str, target_lang: str) -> list:
     """Translate `text` into `target_lang` (the prompts' {{TARGET_LANGUAGE}}):
     a list of passages with their translations (TRANSLATE_JSON_SCHEMA items)."""
@@ -1905,29 +1916,50 @@ def translate_text(text: str, target_lang: str) -> list:
         if not cfg.get("small"):
             ai_jobs.update(job, status=f"Waiting for {ai_model_name(cfg)} …")
             system = _prompt("TRANSLATE_SYSTEM.md").replace("{{TARGET_LANGUAGE}}", target)
+            if len(text.strip()) <= SHORT_TEXT_CHARS:
+                system += _SHORT_TRANSLATION_NOTE.replace("{{TARGET_LANGUAGE}}", target)
             raw = ai_chat(
                 system, text, cfg,
                 json_schema=TRANSLATE_JSON_SCHEMA, on_text=lambda t: ai_jobs.append(job, "answer", t),
             )
             return _parse_suggestions(raw)
         system = _prompt("TRANSLATE_SYSTEM_SMALL.md").replace("{{TARGET_LANGUAGE}}", target)
+        if len(text.strip()) <= SHORT_TEXT_CHARS:
+            system += _SHORT_TRANSLATION_NOTE.replace("{{TARGET_LANGUAGE}}", target)
         items = []
         for paragraph in _each_paragraph(job, text, cfg):
             translation = ai_chat(
                 system, paragraph, cfg,
                 max_tokens=SMALL_MAX_TOKENS, temperature=0.2, on_text=lambda t: ai_jobs.append(job, "answer", t),
             )
-            # (Nearly) unchanged: the paragraph is already in `target`.
-            if difflib.SequenceMatcher(None, paragraph, translation).ratio() < 0.9:
+            if not _translation_unchanged(paragraph, translation):
                 items.append({"original": paragraph, "suggestion": translation, "comment": ""})
         return items
 
     return ai_jobs.run("translate", work, step=None, answer="")
 
 
+SHORT_TEXT_CHARS = 60  # a selected word or phrase, rather than prose
+
+
+def _translation_unchanged(original: str, translation: str) -> bool:
+    """Whether the model gave the text back (it was already in the target
+    language). A long paragraph may come back with small changes; a short text
+    only counts when it is the same apart from case, spaces and punctuation, as
+    the translation of a word can look much like it ("Archivio" → "Archive")."""
+    if len(original.strip()) <= SHORT_TEXT_CHARS:
+        norm = lambda t: re.sub(r"[\W_]+", " ", t).strip().casefold()
+        return norm(original) == norm(translation)
+    return difflib.SequenceMatcher(None, original, translation).ratio() >= 0.9
+
+
 def _each_paragraph(job: dict, text: str, cfg: dict):
-    """The prose paragraphs of `text`, keeping the job's progress up to date."""
+    """The prose paragraphs of `text`, keeping the job's progress up to date.
+    A selection too short to count as a prose paragraph (a word or two) is
+    still worked on, as a whole: the user chose it."""
     paragraphs = prose_paragraphs(text)
+    if not paragraphs and re.search(r"[^\W\d_]{2,}", _prose_only(text)):
+        paragraphs = [text.strip()]
     for n, paragraph in enumerate(paragraphs, 1):
         ai_jobs.update(
             job,
@@ -1936,6 +1968,11 @@ def _each_paragraph(job: dict, text: str, cfg: dict):
             answer="",
         )
         yield paragraph
+
+
+def _prose_only(text: str) -> str:
+    """`text` without wikilinks, link addresses, #tags, footnote markers and citations."""
+    return re.sub(r"\[\[[^\]]*\]\]|\]\([^)]*\)|(^|\s)#[\w/-]+|\[\^[^\]]*\]|\[@[^\]]*\]", " ", text)
 
 
 def prose_paragraphs(text: str) -> list[str]:
@@ -1948,10 +1985,7 @@ def prose_paragraphs(text: str) -> list[str]:
         paragraph = paragraph.strip()
         if not paragraph or paragraph.startswith(("```", "~~~")):
             continue
-        prose = re.sub(
-            r"\[\[[^\]]*\]\]|\]\([^)]*\)|(^|\s)#[\w/-]+|\[\^[^\]]*\]|\[@[^\]]*\]", " ", paragraph
-        )
-        if len(re.findall(r"[^\W\d_]{2,}", prose)) >= 3:
+        if len(re.findall(r"[^\W\d_]{2,}", _prose_only(paragraph))) >= 3:
             out.append(paragraph)
     return out
 

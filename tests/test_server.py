@@ -600,6 +600,29 @@ class AiActionTests(SettingsTestCase):
         item = kwargs["json_schema"]["items"]
         self.assertEqual(sorted(item["properties"]), ["comment", "original", "suggestion"])
 
+    def test_translate_short_selection(self):
+        # One or two words: too short for a prose paragraph, still translated.
+        self.use("small-model")
+        self.chat.side_effect = ["Archive"]
+        self.assertEqual(
+            server.translate_text("Archivio", "English"),
+            [{"original": "Archivio", "suggestion": "Archive", "comment": ""}],
+        )
+        system = self.chat.call_args.args[0]
+        self.assertIn("short selection", system)
+        self.chat.side_effect = ["Livorno."]
+        self.assertEqual(server.translate_text("Livorno", "English"), [])  # given back: unchanged
+        self.chat.side_effect = None
+        self.chat.reset_mock()
+        self.assertEqual(server.translate_text("[@key] 1890", "English"), [])
+        self.chat.assert_not_called()  # nothing to translate
+        self.use("large-model")
+        self.chat.return_value = '[{"original": "Gemeente", "suggestion": "Municipality", "comment": ""}]'
+        server.translate_text("Gemeente", "English")
+        self.assertIn("short selection", self.chat.call_args.args[0])
+        server.translate_text(self.TEXT, "English")
+        self.assertNotIn("short selection", self.chat.call_args.args[0])
+
     def test_llm_search(self):
         self.worker.return_value = {"passages": [{"file": "a.md", "line": 3, "text": "Because."}]}
 
