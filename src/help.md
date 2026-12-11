@@ -113,6 +113,8 @@ The easiest way to make a link is `⌘K`: select the text that should become the
 
 An internal link can be created using the headers of the document. By replacing the spaces in the headers with a dash ('the header' -> 'the-header') and adding a hash-sign in front, they become internal links. A link to the section on footnotes in this document would look like: `[About footnotes in Markdown](#footnote)`, which would render as [About footnotes in Markdown](#footnote)
 
+In the formatted view a link keeps the style of the text around it, with a small icon in front that shows what kind of link it is: a chain for a `[[wikilink]]` to another note, an arrow out of a box for a web link (`https://…`), and a red **Z** for a Zotero link (`zotero://…`).
+
 To follow a link, hold `⌘` (or `Ctrl`) and click it to open it in your browser or the matching app. In the Markdown view you can click anywhere on a `[text](address)` link, its text included, or on a bare address; `⌘`-click a `[[wikilink]]` there to open the note. In the formatted view a `[[wikilink]]` opens with a plain click. This works for ordinary web links as well as app links such as `zotero://…`. (On macOS, `⌘`-click is the reliable gesture, since `Ctrl`-click is taken by the system menu.)
 
 ### Images

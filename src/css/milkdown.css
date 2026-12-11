@@ -105,11 +105,55 @@
   cursor: pointer;
   white-space: nowrap;
 }
-.milkdown .editor a.wikilink::before {
-  content: "🔗\FE0E";
-  font-size: 0.8em;
-  opacity: 0.6;
-  margin-right: 2px;
+
+/* ---- Web and Zotero links: the text keeps its own style (no link colour or
+   underline); an icon in front shows it is a link, as for wikilinks. The real
+   target is in data-href (syntax.js appLinkSchema). ---- */
+.milkdown .editor a[data-href^="http:" i],
+.milkdown .editor a[data-href^="https:" i],
+.milkdown .editor a[data-href^="zotero:" i] {
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+/* The link icons: one size, colour and position for all three kinds, drawn
+   as masks so they take the colour given here. */
+.milkdown .editor a.wikilink::before,
+.milkdown .editor a[data-href^="http:" i]::before,
+.milkdown .editor a[data-href^="https:" i]::before,
+.milkdown .editor a[data-href^="zotero:" i]::before {
+  content: "";
+  display: inline-block;
+  width: 0.75em;
+  height: 0.75em;
+  margin-right: 0.2em;
+  vertical-align: -0.05em;
+  background-color: var(--accent);
+  opacity: 0.7;
+  -webkit-mask: var(--link-icon) center / contain no-repeat;
+  mask: var(--link-icon) center / contain no-repeat;
+}
+/* Internal link: a chain. */
+.milkdown .editor a.wikilink {
+  --link-icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><path d='M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71'/><path d='M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71'/></svg>");
+}
+/* Web link: the usual external-link arrow out of a box. */
+.milkdown .editor a[data-href^="http:" i],
+.milkdown .editor a[data-href^="https:" i] {
+  --link-icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><path d='M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6'/><path d='M15 3h6v6'/><path d='M10 14 21 3'/></svg>");
+}
+/* Zotero link: Zotero's "Z" in a rounded square, in Zotero red. */
+.milkdown .editor a[data-href^="zotero:" i] {
+  --link-icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill-rule='evenodd' d='M5 2h14a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3V5a3 3 0 0 1 3-3Zm2 4v2.6h6.2L6.6 16v2h10.8v-2.6h-6.6L17.4 8V6Z'/></svg>");
+}
+.milkdown .editor a[data-href^="zotero:" i]::before {
+  background-color: #cc2936;
+}
+@media (prefers-color-scheme: dark) {
+  .milkdown .editor a[data-href^="zotero:" i]::before {
+    background-color: #e8505c;
+  }
 }
 
 /* Footnote marker: preview.css sizes `sup.footnote-ref`; this only adds the
