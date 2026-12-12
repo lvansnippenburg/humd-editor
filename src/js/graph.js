@@ -7,6 +7,7 @@
 //   name, and under it their gender and the years they were seen
 
 import { splitFrontMatter } from "/js/wysiwyg.js";
+import { drawGraph3D } from "/js/graph3d.js";
 
 // Global variable to store folder color settings (set by main app)
 export let graphFolderColors = [
@@ -51,7 +52,6 @@ export function buildGraphData(linkIndex) {
       id: key,
       label: label || key,
       type: "document",
-      radius: 8,
       folder: folder,
       color: folderMatch ? folderMatch.color : "#999",
     };
@@ -73,7 +73,6 @@ export function buildGraphData(linkIndex) {
         id: `tag:${tag}`,
         label: `#${tagData.name || tag}`,
         type: "tag",
-        radius: 12,
       };
       nodes.push(node);
       nodeMap.set(node.id, node);
@@ -122,7 +121,6 @@ export function buildGraphData(linkIndex) {
         id: `record:${url}`,
         label: `Record ${uuid.slice(0, 8)}…`,
         type: "record",
-        radius: 10,
         url,
         color: RECORD_COLOR,
       };
@@ -134,10 +132,29 @@ export function buildGraphData(linkIndex) {
     }
   }
 
+  // The more links a node has, the larger it is, so the hubs stand out.
+  const degree = new Map();
+  for (const { source, target } of links) {
+    degree.set(source, (degree.get(source) || 0) + 1);
+    degree.set(target, (degree.get(target) || 0) + 1);
+  }
+  for (const node of nodes) {
+    node.degree = degree.get(node.id) || 0;
+    const { base, growth, max } = NODE_SIZE[node.type];
+    node.radius = Math.min(max, base + growth * Math.sqrt(node.degree));
+  }
+
   return { nodes, links };
 }
 
-const RECORD_COLOR = "#8e44ad";
+// A node's radius: `base` plus `growth` times the square root of its number of
+// links, up to `max`.
+const NODE_SIZE = {
+  document: { base: 5, growth: 1.5, max: 16 },
+  tag: { base: 8, growth: 1.5, max: 22 },
+  record: { base: 7, growth: 1.5, max: 16 },
+};
+
 
 // The label of a record node, in two lines: the name ("Cornelis Winckel, van")
 // and the details ("♂ 1654–1667").
@@ -196,7 +213,21 @@ export function graphNeighbourhood(nodes, links, centerId, steps) {
   };
 }
 
-const DOCUMENT_LINK_COLOR = "#e94b3c";
+export const RECORD_COLOR = "#8e44ad";
+export const DOCUMENT_LINK_COLOR = "#e94b3c";
+export const TAG_COLOR = "#4a90e2";
+export const TAG_LINK_COLOR = "#999";
+export const CURRENT_NOTE_COLOR = "#00a3cc";
+export const CENTRE_RADIUS = 18;
+
+export function nodeColour(d) {
+  return d.type === "tag" ? TAG_COLOR : d.color || "#999";
+}
+
+export function linkColour(d) {
+  return d.type === "tag-link" ? TAG_LINK_COLOR : d.type === "record-link" ? RECORD_COLOR : DOCUMENT_LINK_COLOR;
+}
+
 const NODE_OPACITY = 0.8;
 const FADED_NODE_OPACITY = 0.15;
 const LINK_OPACITY = 0.5;
@@ -300,13 +331,71 @@ export function previewSentences(markdown, count = PREVIEW_SENTENCES) {
   return preview.length > PREVIEW_MAX_CHARS ? `${preview.slice(0, PREVIEW_MAX_CHARS).trimEnd()}…` : preview;
 }
 
-// The chosen view: kept when the graph is redrawn on returning to its tab.
-const graphView = { tag: "", steps: 2 };
+// The chosen view: kept when the graph is redrawn on returning to its tab, and
+// (the mode and what is hidden) across restarts.
+const GRAPH_VIEW_KEY = "humd.graphView";
+const graphView = loadGraphView();
+
+function loadGraphView() {
+  const view = { centre: "", steps: 2, mode: "2d", hidden: [], hideOrphans: false, rotate: false, legendOpen: false };
+  try {
+    const saved = JSON.parse(localStorage.getItem(GRAPH_VIEW_KEY) || "{}");
+    if (saved.mode === "3d") view.mode = "3d";
+    if (Array.isArray(saved.hidden)) view.hidden = saved.hidden.filter((h) => typeof h === "string");
+    view.hideOrphans = saved.hideOrphans === true;
+    view.rotate = saved.rotate === true;
+  } catch {
+    // A damaged setting: the defaults.
+  }
+  return view;
+}
+
+function saveGraphView() {
+  const { mode, hidden, hideOrphans, rotate } = graphView;
+  try {
+    localStorage.setItem(GRAPH_VIEW_KEY, JSON.stringify({ mode, hidden, hideOrphans, rotate }));
+  } catch {
+    // Not kept: no harm.
+  }
+}
+
+// The key under which the legend hides a node: its folder for a note, its type
+// otherwise.
+export function filterKey(node) {
+  return node.type === "document" ? `folder:${node.folder}` : `type:${node.type}`;
+}
+
+// The nodes that aren't hidden, and the links between them; without the nodes
+// left unlinked, when `hideOrphans`. Node `keep` (the centred one) stays.
+export function filterGraph(nodes, links, hidden, hideOrphans, keep) {
+  const hiddenKeys = new Set(hidden);
+  let shown = new Set(nodes.filter((n) => n.id === keep || !hiddenKeys.has(filterKey(n))).map((n) => n.id));
+  const shownLinks = links.filter((l) => shown.has(l.source) && shown.has(l.target));
+  if (hideOrphans) {
+    const linked = new Set(shownLinks.flatMap((l) => [l.source, l.target]));
+    shown = new Set([...shown].filter((id) => id === keep || linked.has(id)));
+  }
+  return { nodes: nodes.filter((n) => shown.has(n.id)), links: shownLinks };
+}
+
+// The nodes whose label contains `query` (ignoring case): exact matches first,
+// then those starting with it, then the rest.
+export function searchNodes(nodes, query) {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const rank = (label) => (label === q || label === `#${q}` ? 0 : label.startsWith(q) || label.startsWith(`#${q}`) ? 1 : 2);
+  return nodes
+    .map((node) => ({ node, label: String(node.label).toLowerCase() }))
+    .filter(({ label }) => label.includes(q))
+    .sort((a, b) => rank(a.label) - rank(b.label) || a.label.localeCompare(b.label))
+    .map(({ node }) => node);
+}
 
 // loadNoteText(id) gives a promise for a note's Markdown, for its preview.
 // `records`: {load(urls) -> promise of {url: summary or {error}}, open(url)}, for
 // the record nodes; a record is loaded when its node is hovered.
-export function renderGraph(container, linkIndex, onDocumentClick, loadNoteText, records) {
+// `options.currentNoteId`: the note last open in the editor, which is marked.
+export function renderGraph(container, linkIndex, onDocumentClick, loadNoteText, records, options = {}) {
   if (!window.d3) {
     console.error("d3.js not loaded");
     return;
@@ -324,95 +413,76 @@ export function renderGraph(container, linkIndex, onDocumentClick, loadNoteText,
     return;
   }
 
-  // Create controls div
-  const controls = document.createElement("div");
-  controls.style.position = "absolute";
-  controls.style.top = "8px";
-  controls.style.right = "8px";
-  controls.style.zIndex = "10";
-  controls.style.display = "flex";
-  controls.style.flexWrap = "wrap";
-  controls.style.justifyContent = "flex-end";
-  controls.style.alignItems = "center";
-  controls.style.gap = "4px";
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  const currentNoteId = nodeById.get(options.currentNoteId)?.type === "document" ? options.currentNoteId : "";
 
-  const buttonStyle = (btn) => {
-    btn.style.padding = "6px 10px";
-    btn.style.fontSize = "12px";
-    btn.style.border = "1px solid var(--border)";
-    btn.style.borderRadius = "4px";
-    btn.style.background = "var(--bg-primary)";
-    btn.style.color = "var(--text-primary)";
-    btn.style.cursor = "pointer";
-    btn.style.transition = "background var(--t-fast)";
-    btn.onmouseover = () => (btn.style.background = "var(--bg-secondary)");
-    btn.onmouseout = () => (btn.style.background = "var(--bg-primary)");
+  const controls = document.createElement("div");
+  controls.className = "graph-controls";
+  const button = (text, title) => {
+    const btn = document.createElement("button");
+    btn.className = "graph-button";
+    btn.textContent = text;
+    if (title) btn.title = title;
+    controls.appendChild(btn);
+    return btn;
   };
 
-  // The tag to centre on, with its number of notes.
+  // What to centre on: a tag, or the current note.
   const tagNodes = nodes
     .filter((n) => n.type === "tag")
     .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
-  if (!tagNodes.some((n) => n.id === graphView.tag)) graphView.tag = "";
+  const centreable = (id) => id === currentNoteId || nodeById.get(id)?.type === "tag";
+  if (!centreable(graphView.centre)) graphView.centre = "";
 
-  const tagSelect = document.createElement("select");
-  tagSelect.className = "graph-tag-select";
-  tagSelect.title = "Centre the graph on a tag";
-  tagSelect.setAttribute("aria-label", "Tag");
-  buttonStyle(tagSelect);
-  tagSelect.style.maxWidth = "200px";
-  tagSelect.add(new Option("All notes", ""));
-  for (const tag of tagNodes) {
-    const count = links.filter((l) => l.target === tag.id).length;
-    tagSelect.add(new Option(`${tag.label} (${count})`, tag.id));
-  }
-  tagSelect.value = graphView.tag;
-  controls.appendChild(tagSelect);
+  const centreSelect = document.createElement("select");
+  centreSelect.className = "graph-button graph-tag-select";
+  centreSelect.title = "Centre the graph on a tag or the current note";
+  centreSelect.setAttribute("aria-label", "Centre");
+  centreSelect.add(new Option("All notes", ""));
+  if (currentNoteId) centreSelect.add(new Option(`Current note: ${nodeById.get(currentNoteId).label}`, currentNoteId));
+  for (const tag of tagNodes) centreSelect.add(new Option(`${tag.label} (${tag.degree})`, tag.id));
+  centreSelect.value = graphView.centre;
+  controls.appendChild(centreSelect);
 
-  // The number of steps from the tag: 1 is its notes, 2 also what those notes
-  // are related to, and so on.
+  // The number of steps from the centre: 1 is what it is linked to, 2 also what
+  // those are linked to, and so on.
   const stepsLabel = document.createElement("label");
+  stepsLabel.className = "graph-steps";
   stepsLabel.textContent = "Steps";
-  stepsLabel.title = "How far to go from the tag: 1 shows its notes, 2 also their other tags and linked notes, and so on";
-  stepsLabel.style.display = "flex";
-  stepsLabel.style.alignItems = "center";
-  stepsLabel.style.gap = "4px";
-  stepsLabel.style.marginRight = "4px";
-  stepsLabel.style.fontSize = "12px";
-  stepsLabel.style.color = "var(--text-primary)";
+  stepsLabel.title =
+    "How far to go from the centre: 1 shows what it is linked to (a tag's notes), 2 also their other tags and linked notes, and so on";
   const stepsInput = document.createElement("input");
-  stepsInput.className = "graph-steps-input";
+  stepsInput.className = "graph-button graph-steps-input";
   stepsInput.type = "number";
   stepsInput.min = "1";
   stepsInput.step = "1";
   stepsInput.value = String(graphView.steps);
-  buttonStyle(stepsInput);
-  stepsInput.style.width = "56px";
-  stepsInput.style.cursor = "text";
   stepsLabel.appendChild(stepsInput);
   controls.appendChild(stepsLabel);
 
-  const zoomInBtn = document.createElement("button");
-  zoomInBtn.textContent = "Zoom In";
-  buttonStyle(zoomInBtn);
-  controls.appendChild(zoomInBtn);
+  // Find a node by its name.
+  const searchInput = document.createElement("input");
+  searchInput.className = "graph-button graph-search";
+  searchInput.type = "search";
+  searchInput.placeholder = "Find…";
+  searchInput.title = "Find a note, tag or person in the graph (Enter: next match, Esc: clear)";
+  searchInput.setAttribute("aria-label", "Find in graph");
+  const searchList = document.createElement("datalist");
+  searchList.id = `graph-search-list-${Math.random().toString(36).slice(2)}`;
+  searchInput.setAttribute("list", searchList.id);
+  controls.append(searchInput, searchList);
 
-  const zoomOutBtn = document.createElement("button");
-  zoomOutBtn.textContent = "Zoom Out";
-  buttonStyle(zoomOutBtn);
-  controls.appendChild(zoomOutBtn);
-
-  const fitBtn = document.createElement("button");
-  fitBtn.textContent = "Fit";
-  buttonStyle(fitBtn);
-  controls.appendChild(fitBtn);
+  const modeBtn = button("", "Show the graph flat (2D) or in space (3D)");
+  const rotateBtn = button("Rotate", "Turn the 3D graph slowly");
+  const zoomInBtn = button("Zoom In");
+  const zoomOutBtn = button("Zoom Out");
+  const fitBtn = button("Fit");
 
   container.appendChild(controls);
 
   // A record's details are fetched only when its node is hovered, as the record
   // server can be slow: once found they are kept on the node (for redraws too);
   // a failure isn't, so the next hover tries again.
-  const nodeById = new Map(nodes.map((n) => [n.id, n]));
   const pendingRecords = new Map(); // url -> promise
   const loadRecord = (d) => {
     const node = nodeById.get(d.id);
@@ -425,6 +495,7 @@ export function renderGraph(container, linkIndex, onDocumentClick, loadNoteText,
           if (summary && !summary.error) {
             const { name, details } = recordLabel(summary);
             Object.assign(node, { label: name, details, loaded: true });
+            updateSearchList();
             return { label: name, details, loaded: true };
           }
           return { details: summary?.error || "not available" };
@@ -439,52 +510,212 @@ export function renderGraph(container, linkIndex, onDocumentClick, loadNoteText,
     return pendingRecords.get(node.url);
   };
 
-  let stopDrawing = null;
-  const draw = () => {
-    stopDrawing?.();
-    const shown = graphView.tag
-      ? graphNeighbourhood(nodes, links, graphView.tag, graphView.steps)
-      : { nodes: nodes.map((n) => ({ ...n })), links: links.map((l) => ({ ...l })) };
-    stopDrawing = drawGraph(container, shown, graphView.tag, onDocumentClick, loadNoteText, records, loadRecord, {
-      zoomInBtn,
-      zoomOutBtn,
-      fitBtn,
-    });
+  let drawing = null; // the drawn graph: {nodes, stop, focus, clearFocus, zoomBy, fit, setRotate}
+  let search = { query: "", index: -1 };
+
+  const updateSearchList = () => {
+    const labels = [...new Set((drawing?.nodes || []).map((n) => n.label))].sort((a, b) =>
+      a.localeCompare(b, undefined, { sensitivity: "base" }),
+    );
+    searchList.replaceChildren(...labels.map((label) => new Option(label)));
   };
 
-  tagSelect.addEventListener("change", () => {
-    graphView.tag = tagSelect.value;
+  const updateButtons = () => {
+    modeBtn.textContent = graphView.mode === "3d" ? "2D" : "3D";
+    rotateBtn.style.display = graphView.mode === "3d" ? "" : "none";
+    rotateBtn.classList.toggle("active", graphView.rotate);
+  };
+
+  const draw = () => {
+    drawing?.stop();
+    search = { query: "", index: -1 };
+    searchInput.classList.remove("not-found");
+    const filtered = filterGraph(nodes, links, graphView.hidden, graphView.hideOrphans, graphView.centre);
+    const shown = graphView.centre
+      ? graphNeighbourhood(filtered.nodes, filtered.links, graphView.centre, graphView.steps)
+      : { nodes: filtered.nodes.map((n) => ({ ...n })), links: filtered.links.map((l) => ({ ...l })) };
+    const drawWith = graphView.mode === "3d" ? drawGraph3D : drawGraph;
+    drawing = drawWith(container, shown, {
+      centerId: graphView.centre,
+      currentNoteId,
+      onDocumentClick,
+      loadNoteText,
+      records,
+      loadRecord,
+      rotate: graphView.rotate,
+    });
+    updateButtons();
+    updateSearchList();
+    if (searchInput.value.trim()) findNext();
+  };
+
+  // Highlight the next node matching the search, and bring it into view.
+  const findNext = () => {
+    const query = searchInput.value;
+    const matches = searchNodes(drawing.nodes, query);
+    searchInput.classList.toggle("not-found", query.trim() !== "" && matches.length === 0);
+    if (matches.length === 0) {
+      search = { query: "", index: -1 };
+      drawing.clearFocus();
+      return;
+    }
+    const index = query === search.query ? (search.index + 1) % matches.length : 0;
+    search = { query, index };
+    drawing.focus(matches[index].id);
+  };
+
+  centreSelect.addEventListener("change", () => {
+    graphView.centre = centreSelect.value;
     draw();
   });
   stepsInput.addEventListener("input", () => {
     const steps = parseInt(stepsInput.value, 10);
     if (!(steps >= 1) || steps === graphView.steps) return; // e.g. while retyping
     graphView.steps = steps;
-    if (graphView.tag) draw();
+    if (graphView.centre) draw();
   });
   // Don't leave something unusable in the box.
   stepsInput.addEventListener("change", () => {
     stepsInput.value = String(graphView.steps);
   });
+  searchInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      findNext();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      searchInput.value = "";
+      searchInput.classList.remove("not-found");
+      search = { query: "", index: -1 };
+      drawing.clearFocus();
+    }
+  });
+  // A choice from the list (or the box cleared with its ×).
+  searchInput.addEventListener("input", (event) => {
+    if (!searchInput.value) {
+      searchInput.classList.remove("not-found");
+      search = { query: "", index: -1 };
+      drawing.clearFocus();
+    } else if (!event.inputType || event.inputType === "insertReplacementText") {
+      findNext();
+    }
+  });
+  modeBtn.addEventListener("click", () => {
+    graphView.mode = graphView.mode === "3d" ? "2d" : "3d";
+    saveGraphView();
+    draw();
+  });
+  rotateBtn.addEventListener("click", () => {
+    graphView.rotate = !graphView.rotate;
+    saveGraphView();
+    drawing.setRotate(graphView.rotate);
+    updateButtons();
+  });
+  zoomInBtn.addEventListener("click", () => drawing.zoomBy(1.3));
+  zoomOutBtn.addEventListener("click", () => drawing.zoomBy(1 / 1.3));
+  fitBtn.addEventListener("click", () => drawing.fit());
+
+  container.appendChild(createLegend(nodes, currentNoteId, draw));
 
   draw();
 
-  // Cleanup function
-  return () => stopDrawing();
+  return () => drawing?.stop();
+}
+
+// The legend at the bottom left: the colours of the folders and kinds of
+// nodes, which can be hidden, and of the links.
+function createLegend(nodes, currentNoteId, onChange) {
+  const legend = document.createElement("details");
+  legend.className = "graph-legend";
+  legend.open = graphView.legendOpen;
+  legend.addEventListener("toggle", () => (graphView.legendOpen = legend.open));
+  const summary = document.createElement("summary");
+  summary.textContent = "Legend";
+  legend.appendChild(summary);
+
+  const row = (swatch, text, key) => {
+    const el = document.createElement(key ? "label" : "div");
+    el.className = "graph-legend-row";
+    if (key) {
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = !graphView.hidden.includes(key);
+      box.addEventListener("change", () => {
+        graphView.hidden = box.checked ? graphView.hidden.filter((k) => k !== key) : [...graphView.hidden, key];
+        saveGraphView();
+        onChange();
+      });
+      el.appendChild(box);
+    }
+    const name = document.createElement("span");
+    name.textContent = text;
+    el.append(swatch, name);
+    legend.appendChild(el);
+  };
+  const dot = (colour, ring = false) => {
+    const el = document.createElement("span");
+    el.className = `graph-legend-dot${ring ? " ring" : ""}`;
+    el.style.setProperty("--swatch", colour);
+    return el;
+  };
+  const line = (colour, style) => {
+    const el = document.createElement("span");
+    el.className = `graph-legend-line ${style}`;
+    el.style.setProperty("--swatch", colour);
+    return el;
+  };
+  const count = (n) => ` (${n})`;
+
+  const folders = new Map(); // folder -> {colour, count}
+  for (const n of nodes) {
+    if (n.type !== "document") continue;
+    const folder = folders.get(n.folder) || { colour: n.color, count: 0 };
+    folder.count++;
+    folders.set(n.folder, folder);
+  }
+  const byName = (a, b) => a[0].localeCompare(b[0], undefined, { sensitivity: "base" });
+  for (const [folder, { colour, count: n }] of [...folders].sort(byName)) {
+    row(dot(colour), `${folder}${count(n)}`, `folder:${folder}`);
+  }
+  const tags = nodes.filter((n) => n.type === "tag").length;
+  if (tags) row(dot(TAG_COLOR), `Tags${count(tags)}`, "type:tag");
+  const people = nodes.filter((n) => n.type === "record").length;
+  if (people) row(dot(RECORD_COLOR), `Persons${count(people)}`, "type:record");
+
+  const orphans = document.createElement("label");
+  orphans.className = "graph-legend-row graph-legend-option";
+  const orphansBox = document.createElement("input");
+  orphansBox.type = "checkbox";
+  orphansBox.checked = graphView.hideOrphans;
+  orphansBox.addEventListener("change", () => {
+    graphView.hideOrphans = orphansBox.checked;
+    saveGraphView();
+    onChange();
+  });
+  orphans.append(orphansBox, "Hide unlinked notes");
+  legend.appendChild(orphans);
+
+  const separator = document.createElement("div");
+  separator.className = "graph-legend-separator";
+  legend.appendChild(separator);
+  if (currentNoteId) row(dot(CURRENT_NOTE_COLOR, true), "Current note");
+  row(line(DOCUMENT_LINK_COLOR, "arrow"), "Link between notes");
+  row(line(TAG_LINK_COLOR, "dashed"), "Tagged");
+  if (people) row(line(RECORD_COLOR, ""), "Mentions a person");
+  const hint = document.createElement("div");
+  hint.className = "graph-legend-hint";
+  hint.textContent = "Larger: more links. Double-click a note to open it.";
+  legend.appendChild(hint);
+  return legend;
 }
 
 // Draw `nodes` and `links` in a new SVG, in place of the previous one. With
-// `centerId`, that node stays in the middle of the view. Returns a function
-// that stops the simulation.
+// `centerId`, that node stays in the middle of the view. Returns the drawing:
+// {nodes, stop(), focus(id), clearFocus(), zoomBy(factor), fit(), setRotate()}.
 function drawGraph(
   container,
   { nodes, links },
-  centerId,
-  onDocumentClick,
-  loadNoteText,
-  records,
-  loadRecord,
-  { zoomInBtn, zoomOutBtn, fitBtn },
+  { centerId, currentNoteId, onDocumentClick, loadNoteText, records, loadRecord },
 ) {
   container.querySelector("svg")?.remove();
 
@@ -494,10 +725,11 @@ function drawGraph(
 
   const centerNode = nodes.find((n) => n.id === centerId);
   if (centerNode) {
-    centerNode.radius = 18;
+    centerNode.radius = Math.max(centerNode.radius, CENTRE_RADIUS);
     centerNode.fx = width / 2;
     centerNode.fy = height / 2;
   }
+  const currentNode = nodes.find((n) => n.id === currentNoteId);
 
   // Create SVG
   const svg = window.d3
@@ -538,7 +770,7 @@ function drawGraph(
     .enter()
     .append("path")
     .attr("fill", "none")
-    .attr("stroke", (d) => (d.type === "tag-link" ? "#999" : d.type === "record-link" ? RECORD_COLOR : DOCUMENT_LINK_COLOR))
+    .attr("stroke", linkColour)
     .attr("stroke-width", (d) => (d.type === "tag-link" ? 1 : d.type === "record-link" ? 1.5 : 2))
     .attr("stroke-dasharray", (d) => (d.type === "tag-link" ? "4,4" : "none"))
     .attr("opacity", LINK_OPACITY)
@@ -556,6 +788,21 @@ function drawGraph(
     .attr("opacity", LINK_OPACITY)
     .style("transition", "opacity 0.15s");
 
+  // A ring around the current note
+  const haloElements = g
+    .append("g")
+    .selectAll("circle")
+    .data(currentNode ? [currentNode] : [])
+    .enter()
+    .append("circle")
+    .attr("class", "graph-current-halo")
+    .attr("r", (d) => d.radius + 4)
+    .attr("fill", "none")
+    .attr("stroke", CURRENT_NOTE_COLOR)
+    .attr("stroke-width", 2.5)
+    .attr("pointer-events", "none")
+    .style("transition", "opacity 0.15s");
+
   // Add nodes
   const nodeElements = g
     .append("g")
@@ -564,16 +811,17 @@ function drawGraph(
     .enter()
     .append("circle")
     .attr("r", (d) => d.radius)
-    .attr("fill", (d) => {
-      if (d.type === "tag") return "#4a90e2";
-      return d.color || "#999"; // use node's color, fallback to gray
-    })
+    .attr("fill", nodeColour)
     .attr("opacity", NODE_OPACITY)
     .style("transition", "opacity 0.15s")
     .style("cursor", (d) => (d.type === "document" || d.type === "record" ? "pointer" : "default"));
 
-  // Always labelled: the centred node. Tags and records show theirs on hover.
-  const labelShown = (d) => d === centerNode;
+  // The node found with the search, if any.
+  let focused = null;
+
+  // Always labelled: the centred node, the current note and the one found.
+  // Tags and records show theirs on hover.
+  const labelShown = (d) => d === centerNode || d === currentNode || d === focused;
 
   // Add labels (shown on hover)
   const labels = g
@@ -584,7 +832,7 @@ function drawGraph(
     .append("text")
     .attr("class", "graph-label")
     .attr("text-anchor", "middle")
-    .attr("dy", (d) => (labelShown(d) || d.type === "record" ? `${d.radius + 12}px` : "0.3em"))
+    .attr("dy", (d) => `${d.radius + 12}px`)
     .attr("font-size", "11px")
     .attr("pointer-events", "none")
     .attr("opacity", (d) => (labelShown(d) ? 1 : 0))
@@ -615,15 +863,24 @@ function drawGraph(
     for (const link of links) {
       if (touches(link)) connected.add(link.source).add(link.target);
     }
-    nodeElements.attr("opacity", (node) => (connected.has(node) ? NODE_OPACITY : FADED_NODE_OPACITY));
+    const nodeOpacity = (node) => (connected.has(node) ? NODE_OPACITY : FADED_NODE_OPACITY);
+    nodeElements.attr("opacity", nodeOpacity);
+    haloElements.attr("opacity", (node) => (connected.has(node) ? 1 : FADED_NODE_OPACITY));
     const linkOpacity = (link) => (touches(link) ? HOVERED_LINK_OPACITY : FADED_LINK_OPACITY);
     linkElements.attr("opacity", linkOpacity);
     arrowElements.attr("opacity", linkOpacity);
   };
-  const clearFade = () => {
-    nodeElements.attr("opacity", NODE_OPACITY);
-    linkElements.attr("opacity", LINK_OPACITY);
-    arrowElements.attr("opacity", LINK_OPACITY);
+  // Back to the view without hovering: around the node found, if any.
+  const rest = () => {
+    if (focused) {
+      fadeAround(focused);
+    } else {
+      nodeElements.attr("opacity", NODE_OPACITY);
+      haloElements.attr("opacity", 1);
+      linkElements.attr("opacity", LINK_OPACITY);
+      arrowElements.attr("opacity", LINK_OPACITY);
+    }
+    labels.attr("opacity", (node) => (labelShown(node) ? 1 : 0));
   };
 
   // Hover effects: a tag shows its name, a note a preview.
@@ -636,19 +893,13 @@ function drawGraph(
     })
     .on("mousemove", (event) => preview.move(event))
     .on("mouseleave", () => {
-      clearFade();
-      labels.attr("opacity", (node) => (labelShown(node) ? 1 : 0));
+      rest();
       preview.hide();
     });
 
   // Command+click or a double-click opens a document, or a record in the
   // browser (a regular click can start a drag).
-  const open = (d) => {
-    if (d.type === "document" && onDocumentClick) onDocumentClick(d.id);
-    else if (d.type === "record" && records?.open) records.open(d.url);
-    else return false;
-    return true;
-  };
+  const open = (d) => openNode(d, onDocumentClick, records);
   nodeElements.on("click", (event, d) => {
     if ((event.metaKey || event.ctrlKey) && open(d)) event.preventDefault();
   });
@@ -692,6 +943,14 @@ function drawGraph(
 
   svg.call(zoom);
 
+  // Show the point (x, y) of the graph in the middle, at `scale`.
+  const centreOn = (x, y, scale) => {
+    svg
+      .transition()
+      .duration(750)
+      .call(zoom.transform, window.d3.zoomIdentity.translate(width / 2 - scale * x, height / 2 - scale * y).scale(scale));
+  };
+
   // Function to fit all nodes in view
   const fitToScreen = () => {
     if (centerNode) {
@@ -699,44 +958,13 @@ function drawGraph(
       const reach = (axis, size) =>
         (2 * Math.max(...nodes.map((n) => Math.abs(n[axis] - centerNode[axis]) + n.radius))) / size;
       const scale = Math.min(2, 0.85 / Math.max(reach("x", width), reach("y", height)));
-      svg
-        .transition()
-        .duration(750)
-        .call(
-          zoom.transform,
-          window.d3.zoomIdentity
-            .translate(width / 2 - scale * centerNode.x, height / 2 - scale * centerNode.y)
-            .scale(scale),
-        );
+      centreOn(centerNode.x, centerNode.y, scale);
       return;
     }
     const bounds = g.node().getBBox();
-    const fullWidth = bounds.width;
-    const fullHeight = bounds.height;
-    const midX = bounds.x + fullWidth / 2;
-    const midY = bounds.y + fullHeight / 2;
-
-    const scale = 0.85 / Math.max(fullWidth / width, fullHeight / height);
-    const translate = [width / 2 - scale * midX, height / 2 - scale * midY];
-
-    svg
-      .transition()
-      .duration(750)
-      .call(
-        zoom.transform,
-        window.d3.zoomIdentity.translate(translate[0], translate[1]).scale(scale),
-      );
+    const scale = 0.85 / Math.max(bounds.width / width, bounds.height / height);
+    centreOn(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2, scale);
   };
-
-  zoomInBtn.onclick = () => {
-    svg.transition().call(zoom.scaleBy, 1.3);
-  };
-
-  zoomOutBtn.onclick = () => {
-    svg.transition().call(zoom.scaleBy, 1 / 1.3);
-  };
-
-  fitBtn.onclick = fitToScreen;
 
   // Update positions on simulation tick
   const updatePositions = () => {
@@ -744,36 +972,61 @@ function drawGraph(
     arrowElements.attr("d", linkArrowPath);
 
     nodeElements.attr("cx", (d) => d.x).attr("cy", (d) => d.y);
+    haloElements.attr("cx", (d) => d.x).attr("cy", (d) => d.y);
 
     labels.attr("x", (d) => d.x).attr("y", (d) => d.y);
     labels.select("tspan.graph-label-details").attr("x", (d) => d.x);
   };
   simulation.on("tick", updatePositions);
 
+  let fitTimer = null;
   if (centerNode) {
     // Show the result of a choice settled, so the fit below is the right one.
     simulation.stop();
     simulation.tick(300);
     updatePositions();
     fitToScreen();
-    return () => {
-      preview.remove();
-      simulation.stop();
-    };
+  } else {
+    // Fit to screen after simulation settles
+    fitTimer = setTimeout(fitToScreen, 500);
   }
 
-  // Fit to screen after simulation settles
-  const fitTimer = setTimeout(fitToScreen, 500);
-
-  return () => {
-    clearTimeout(fitTimer);
-    preview.remove();
-    simulation.stop();
+  return {
+    nodes,
+    stop() {
+      clearTimeout(fitTimer);
+      preview.remove();
+      simulation.stop();
+      svg.remove();
+    },
+    focus(id) {
+      focused = nodes.find((n) => n.id === id) || null;
+      rest();
+      if (focused) centreOn(focused.x, focused.y, Math.max(window.d3.zoomTransform(svg.node()).k, 1.5));
+      return Boolean(focused);
+    },
+    clearFocus() {
+      focused = null;
+      rest();
+    },
+    zoomBy(factor) {
+      svg.transition().call(zoom.scaleBy, factor);
+    },
+    fit: fitToScreen,
+    setRotate() {}, // only in 3D
   };
 }
 
+// Open a document, or a record in the browser. False for other nodes.
+export function openNode(d, onDocumentClick, records) {
+  if (d.type === "document" && onDocumentClick) onDocumentClick(d.id);
+  else if (d.type === "record" && records?.open) records.open(d.url);
+  else return false;
+  return true;
+}
+
 // The box with a note's name and first sentences, next to the pointer.
-function createNotePreview(container, loadNoteText) {
+export function createNotePreview(container, loadNoteText) {
   const el = document.createElement("div");
   el.className = "graph-note-preview";
   el.style.display = "none";

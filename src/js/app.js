@@ -121,6 +121,9 @@ let tabCounter = 0;
 let fileTreeCache = [];
 let vaultHashCache = ""; // notes' paths + mtimes: changes on every save
 let vaultTreeHashCache = ""; // all paths: changes when the file browser's contents change
+// The graph tab's stand-in for a path (it is saved with the open tabs).
+const GRAPH_TAB_PATH = "__graph__";
+
 let noteIndexCache = {}; // lowercased note name -> full path, from the link index
 let tagIndexCache = {}; // lowercased tag -> {name, count, files}, from the link index
 let untaggedCache = []; // paths of files with no tags at all, from the link index
@@ -634,7 +637,7 @@ async function initialize() {
       openFilesToPrefetch.length > 0
         ? Promise.allSettled(
             openFilesToPrefetch.map((path) =>
-              apiFetch(`/api/read-file?path=${encodeURIComponent(path)}`),
+              path === GRAPH_TAB_PATH ? "" : apiFetch(`/api/read-file?path=${encodeURIComponent(path)}`),
             ),
           )
         : Promise.resolve([]),
@@ -664,7 +667,9 @@ async function initialize() {
 
       openFilesToPrefetch.forEach((path) => {
         const mediaType = mediaTypeForPath(path);
-        if (mediaType) {
+        if (path === GRAPH_TAB_PATH) {
+          pane.tabs.push({ id: `tab-${++tabCounter}`, path, isGraph: true, isDirty: false, content: "" });
+        } else if (mediaType) {
           pane.tabs.push({
             id: `tab-${++tabCounter}`,
             path,
@@ -1582,6 +1587,9 @@ function scrollTabBar(direction) {
   bar.scrollBy({ left: direction * bar.clientWidth * 0.7, behavior: "smooth" });
 }
 
+// The note last shown in the editor, for the graph to mark.
+let lastDocumentPath = null;
+
 async function switchToTab(tabId) {
   if (tabId === activeTabId) return;
   // Cancellation token: a newer switch bumps the counter, and this run's
@@ -1597,6 +1605,7 @@ async function switchToTab(tabId) {
   if (activeTabId !== null) {
     const cur = getActiveTab();
     if (cur && !cur.isGraph && !cur.isMedia) {
+      lastDocumentPath = cur.path; // marked in the graph as the current note
       clearTimeout(autoSaveDebounceTimer);
       clearTimeout(undoDebounceTimer);
       cur.content = getEditorContent();
@@ -1689,7 +1698,8 @@ async function switchToTab(tabId) {
         load: async (urls) => (await apiPost("/api/records", { urls })).records || {},
         open: (url) => openExternalUrl(url),
       };
-      graphCleanup = renderGraph(graphContainer, linkIndex, onDocClick, loadNoteText, records);
+      const currentNoteId = Object.keys(noteIndexCache).find((key) => noteIndexCache[key] === lastDocumentPath);
+      graphCleanup = renderGraph(graphContainer, linkIndex, onDocClick, loadNoteText, records, { currentNoteId });
     }
   } else {
     // Show document tab
@@ -1852,12 +1862,12 @@ function showMediaContainer(tab) {
 
 async function openGraphTab() {
   // Check if graph tab already exists
-  let graphTab = tabs.find((t) => t.path === "__graph__");
+  let graphTab = tabs.find((t) => t.path === GRAPH_TAB_PATH);
   if (!graphTab) {
     // Create a new graph tab
     graphTab = {
       id: ++tabCounter,
-      path: "__graph__",
+      path: GRAPH_TAB_PATH,
       isGraph: true,
       isDirty: false,
       content: "",
